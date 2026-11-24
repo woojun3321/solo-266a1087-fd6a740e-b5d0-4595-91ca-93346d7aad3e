@@ -1,9 +1,49 @@
-# 展会团购退票供数 API
+# 展会团购退票供数 + 代理净票款分账 API
 
-展会团购票按整批实收金额登记，财务数仓按退回票号冲减收入的供数服务。
-FastAPI + SQLite（账存）+ Docker Compose 启动。
+展会团购票按整批实收金额登记，财务数仓按退回票号冲减收入，并按代理办理票号转交、
+核算代理净票款分账的供数服务。FastAPI + SQLite（账存）+ Docker Compose 启动。
 
-## 核心规则与设计约束
+## 代理净票款分账（转交）规则
+
+财务凭 **批号 + 批内唯一转交单号 + 一个含首尾的批内号段 + 接手代理** 办理转交：
+
+| 业务规则 | 实现 |
+| --- | --- |
+| 首笔转交前的批次余额作“未归属期初” | 首笔转交同事务写 `split_batches.opening_balance`（取当时批账本余额）与一条 `opening` 代理分录；此前历史被期初吸收，**转交不重放历史流水** |
+| 整段票号都归接手代理 | `ownership_segments` 保存当前归属分区（只存首尾、相邻同代理合并），转交号段整体替换归属 |
+| 未被有效退单占用的票款才划转 | 转交金额 = 号段原分摊额 − 与 `active` 退单相交部分；按当前归属分区“各原归属”分别出账，接手代理整额入账 |
+| 此后退票按退票入账时归属拆分 | 退票批次账目与代理分录同事务；按当前归属分区切分，金额合计严格等于退票额（同一分摊公式，无尾差） |
+| 撤销按撤销入账时归属拆分 | 冲回给撤销时点的当前归属；**不回改原退票代理分录**，已入账分录保留原归属与金额 |
+| 余额恒等式 | `未归属余额 + Σ 各代理余额 == 批次账面余额`，每次提交后成立（响应中 `balanced=true`） |
+| 逐笔可追溯 | 转交类分录带 `transfer_no`；退票/撤销类分录带 `ledger_entry_id`（批次 `ledger_entries.id`），撤销分录另在 `detail.original_refund_ledger_entry_id` 指向原退票账目 |
+| 幂等 | 同批号+转交单号+同代理同号段重送回放原结果（`idempotent=true`）；同号改代理或号段 → 409 |
+| 并发原子 | 转交/退票/撤销都在同一 `BEGIN IMMEDIATE` 事务内写归属、批次账目（退/撤）、代理分录与单据；失败整体回滚保留原状；并发按获锁（入账）先后核算 |
+| 全程按号段 | 归属、转交单、代理拆分均只存首尾；金额走 `allocation` 的 O(1) 区间公式，不逐张展开票号 |
+
+### 分账 API
+
+| 方法/路径 | 说明 |
+| --- | --- |
+| `POST /api/transfers` | 转交 `{batch_no, transfer_no, agent, segment:{first_ticket,last_ticket}}`（也接受扁平 `first_ticket/last_ticket`、单元素 `segments`、`agent_no/agent_code/to_agent` 等别名；批号也可走 `POST /api/batches/{batch_no}/transfers`） |
+| `GET /api/batches/{batch_no}/agent-ledger` | **期初 + 各代理余额 + 逐笔变动**（含 `changes`/`entries`、未归属余额、平衡校验、转交单）。路径别名：`agent_ledger`、`agents/ledger`、`split`、`split-ledger`、`agent-balances`、`balances`、`agents`、`settlements`、`transfers` 等 |
+| `GET /api/batches/{batch_no}/agents/{agent}` | 单个代理台账；`agent` 传 `UNASSIGNED`/`unassigned`/`未归属` 查未归属 |
+| `POST /api/batches/{batch_no}/enable-split` | 可选：显式启用分账并冻结期初（幂等；不调用则首笔转交自动启用） |
+| `GET /api/agent-ledgers`、`GET /api/splits` | 全部已启用分账批次的余额摘要 |
+| `GET /api/batches/{batch_no}/ledger` | 原批次账目，响应另含 `transfers` 与内嵌 `agent_ledger` |
+
+代理分录类型：`opening`（未归属期初，正）、`transfer_out`（划出，负）、
+`transfer_in`（划入，正）、`refund`（退票拆分，负）、`reversal`（撤销拆分，正）；
+每条带该代理自己的 `balance_after`。
+
+> 为兼容不同调用约定，分账响应在规范字段之外附带多组别名字段（如
+> `agent_no/agent_code`、`signed_amount/amount`、`opening_balance/opening_amount`、
+> `changes/movements`、`agents/agent_balances/balances` 等），数据本身一致。
+
+---
+
+## 既有退票供数能力
+
+### 核心规则与设计约束
 
 | 约束 | 实现方式 |
 | --- | --- |
@@ -58,7 +98,9 @@ docker compose down            # 停止；加 -v 同时清除数据卷
 | `POST /api/refunds` | 退单 `{batch_no, refund_no, segments:[{first_ticket,last_ticket}...]}` |
 | `POST /api/refunds/reverse` | 撤销 `{batch_no, refund_no}` |
 | `GET /api/batches/{batch_no}/refunds` | 该批全部退单（含撤销态、逐段金额） |
-| `GET /api/batches/{batch_no}/ledger` | 逐单冲减/冲回流水与批次余额 |
+| `GET /api/batches/{batch_no}/ledger` | 逐单冲减/冲回流水与批次余额（含转交单、代理分账） |
+| `POST /api/transfers` | 代理转交（批号+转交单号+一个号段+接手代理），幂等 |
+| `GET /api/batches/{batch_no}/agent-ledger` | 期初/各代理余额/逐笔变动（可追转交单号或账目 ID） |
 
 ### 状态码约定
 
@@ -83,3 +125,9 @@ pytest -q
 
 覆盖：分摊恒等式、号段公式与逐张枚举对照、拆单/顺序不变性、三类整单退回、
 幂等重放、撤销释放与冲回、并发退票/并发撤销原子性、无逐票行存储、索引查询计划。
+
+分账新增覆盖（`tests/test_agent_split.py`）：未归属期初（含首转前退票）、
+有效退单占用不划款、多原归属拆分、退票/撤销按入账时归属拆分、历史分录不可变、
+余额恒等式、转交幂等与同号改内容 409、逐笔可追溯、校验/404/422、
+超大票号与号段-only 存储、中途故障整体回滚、同号/混合并发原子性，
+以及票号级随机 oracle（API 余额与逐票归属模型逐笔一致）。
